@@ -8,6 +8,7 @@ Responsibilities:
      as a MongoDB operation and deleting it on success.
 """
 
+import atexit
 import json
 import threading
 import time
@@ -188,6 +189,36 @@ def _sync_loop():
 # Public entry point
 # ---------------------------------------------------------------------------
 
+def _flush_queue():
+    """Drain every remaining sync_queue entry synchronously (called at exit)."""
+    try:
+        with local_db._lock:
+            rows = [
+                dict(r)
+                for r in local_db._conn.execute(
+                    "SELECT * FROM sync_queue ORDER BY id"
+                ).fetchall()
+            ]
+        if not rows:
+            return
+        print(f"[sync] Flushing {len(rows)} pending entries to MongoDB …")
+        db = _get_mongo()
+        for entry in rows:
+            try:
+                _process_entry(db, entry)
+                with local_db._lock:
+                    local_db._conn.execute(
+                        "DELETE FROM sync_queue WHERE id = ?", (entry["id"],)
+                    )
+                    local_db._conn.commit()
+            except Exception:
+                traceback.print_exc()
+                break  # stop on first error — remaining entries stay queued
+        print("[sync] Flush complete.")
+    except Exception:
+        traceback.print_exc()
+
+
 def start_sync_worker():
     """Start the background sync (called once from ``database.init_db``)."""
     global _started, _thread
@@ -202,6 +233,9 @@ def start_sync_worker():
         except Exception:
             traceback.print_exc()
             print("[sync] Initial pull failed — continuing with empty local DB.")
+
+    # Register shutdown hook — flush remaining queue before process exits.
+    atexit.register(_flush_queue)
 
     # Background daemon thread for queue draining.
     _thread = threading.Thread(target=_sync_loop, daemon=True, name="mongo-sync")
